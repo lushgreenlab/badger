@@ -22,10 +22,10 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/dgraph-io/ristretto/v2/z"
 	"github.com/lushgreenlab/badger/v4/pb"
 	"github.com/lushgreenlab/badger/v4/skl"
 	"github.com/lushgreenlab/badger/v4/y"
-	"github.com/dgraph-io/ristretto/v2/z"
 )
 
 // memTable structure stores a skiplist and a corresponding WAL. Writes to memTable are written
@@ -264,15 +264,22 @@ type logFile struct {
 	opt      Options
 }
 
+// Truncate may move the mapping. Readers retain a read lock until their value
+// callback returns, including while a write batch grows the active value log.
 func (lf *logFile) Truncate(end int64) error {
+	lf.lock.Lock()
+	defer lf.lock.Unlock()
 	if fi, err := lf.Fd.Stat(); err != nil {
 		return fmt.Errorf("while file.stat on file: %s, error: %v\n", lf.Fd.Name(), err)
 	} else if fi.Size() == end {
 		return nil
 	}
 	y.AssertTrue(!lf.opt.ReadOnly)
+	if err := lf.MmapFile.Truncate(end); err != nil {
+		return err
+	}
 	lf.size.Store(uint32(end))
-	return lf.MmapFile.Truncate(end)
+	return nil
 }
 
 // encodeEntry will encode entry to the buf
@@ -411,13 +418,6 @@ func (lf *logFile) doneWriting(offset uint32) error {
 			return y.Wrapf(err, "Unable to sync value log: %q", lf.path)
 		}
 	}
-
-	// Before we were acquiring a lock here on lf.lock, because we were invalidating the file
-	// descriptor due to reopening it as read-only. Now, we don't invalidate the fd, but unmap it,
-	// truncate it and remap it. That creates a window where we have segfaults because the mmap is
-	// no longer valid, while someone might be reading it. Therefore, we need a lock here again.
-	lf.lock.Lock()
-	defer lf.lock.Unlock()
 
 	if err := lf.Truncate(int64(offset)); err != nil {
 		return y.Wrapf(err, "Unable to truncate file: %q", lf.path)
