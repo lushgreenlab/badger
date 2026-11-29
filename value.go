@@ -24,8 +24,8 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 
-	"github.com/lushgreenlab/badger/v4/y"
 	"github.com/dgraph-io/ristretto/v2/z"
+	"github.com/lushgreenlab/badger/v4/y"
 )
 
 // maxVlogFileSize is the maximum size of the vlog file which can be created. Vlog Offset is of
@@ -964,41 +964,17 @@ func (vlog *valueLog) getFileRLocked(vp valuePointer) (*logFile, error) {
 // TODO: Make this read private.
 func (vlog *valueLog) Read(vp valuePointer, _ *y.Slice) ([]byte, func(), error) {
 	buf, lf, err := vlog.readValueBytes(vp)
-	// log file is locked so, decide whether to lock immediately or let the caller to
-	// unlock it, after caller uses it.
-	cb := vlog.getUnlockCallback(lf)
-	if err != nil {
-		return nil, cb, err
-	}
-
-	if vlog.opt.VerifyValueChecksum {
-		hash := crc32.New(y.CastagnoliCrcTable)
-		if _, err := hash.Write(buf[:len(buf)-crc32.Size]); err != nil {
-			runCallback(cb)
-			return nil, nil, y.Wrapf(err, "failed to write hash for vp %+v", vp)
-		}
-		// Fetch checksum from the end of the buffer.
-		checksum := buf[len(buf)-crc32.Size:]
-		if hash.Sum32() != y.BytesToU32(checksum) {
-			runCallback(cb)
-			return nil, nil, y.Wrapf(y.ErrChecksumMismatch, "value corrupted for vp: %+v", vp)
-		}
-	}
 	var h header
-	headerLen := h.Decode(buf)
-	kv := buf[headerLen:]
-	if lf.encryptionEnabled() {
-		kv, err = lf.decryptKV(kv, vp.Offset)
-		if err != nil {
-			return nil, cb, err
-		}
+	var kv []byte
+	if err == nil {
+		kv, err = lf.decodeKV(buf, vp.Offset, &h, vlog.opt.VerifyValueChecksum)
 	}
-	if uint32(len(kv)) < h.klen+h.vlen {
-		vlog.db.opt.Errorf("Invalid read: vp: %+v", vp)
-		return nil, nil, fmt.Errorf("Invalid read: Len: %d read at:[%d:%d]",
-			len(kv), h.klen, h.klen+h.vlen)
+	if err != nil {
+		runCallback(vlog.getUnlockCallback(lf))
+		return nil, nil, err
 	}
-	return kv[h.klen : h.klen+h.vlen], cb, nil
+	// Only a successful read transfers the read lock to the caller.
+	return kv[h.klen:], lf.lock.RUnlock, nil
 }
 
 // getUnlockCallback will returns a function which unlock the logfile if the logfile is mmaped.

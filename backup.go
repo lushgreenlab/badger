@@ -10,14 +10,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"fmt"
 	"io"
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/dgraph-io/ristretto/v2/z"
 	"github.com/lushgreenlab/badger/v4/pb"
 	"github.com/lushgreenlab/badger/v4/y"
-	"github.com/dgraph-io/ristretto/v2/z"
 )
 
 // flushThreshold determines when a buffer will be flushed. When performing a
@@ -61,8 +60,8 @@ func (stream *Stream) Backup(w io.Writer, since uint64) (uint64, error) {
 				return list, nil
 			}
 			if item.Version() < since {
-				return nil, fmt.Errorf("Backup: Item Version: %d less than sinceTs: %d",
-					item.Version(), since)
+				// Remaining versions of this key are older as well.
+				return list, nil
 			}
 
 			var valCopy []byte

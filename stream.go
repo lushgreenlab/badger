@@ -8,6 +8,7 @@ package badger
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -16,9 +17,9 @@ import (
 	humanize "github.com/dustin/go-humanize"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/dgraph-io/ristretto/v2/z"
 	"github.com/lushgreenlab/badger/v4/pb"
 	"github.com/lushgreenlab/badger/v4/y"
-	"github.com/dgraph-io/ristretto/v2/z"
 )
 
 const batchSize = 16 << 20 // 16 MB
@@ -151,6 +152,7 @@ func (st *Stream) ToList(key []byte, itr *Iterator) (*pb.KVList, error) {
 // keyRange is [start, end), including start, excluding end. Do ensure that the start,
 // end byte slices are owned by keyRange struct.
 func (st *Stream) produceRanges(ctx context.Context) {
+	defer close(st.rangeCh)
 	ranges := st.db.Ranges(st.Prefix, st.NumGo)
 	y.AssertTrue(len(ranges) > 0)
 	y.AssertTrue(ranges[0].left == nil)
@@ -162,11 +164,14 @@ func (st *Stream) produceRanges(ctx context.Context) {
 		return ranges[i].size > ranges[j].size
 	})
 	for i, r := range ranges {
-		st.rangeCh <- *r
+		select {
+		case st.rangeCh <- *r:
+		case <-ctx.Done():
+			return
+		}
 		st.db.opt.Infof("Sent range %d for iteration: [%x, %x) of size: %s\n",
 			i, r.left, r.right, humanize.IBytes(uint64(r.size)))
 	}
-	close(st.rangeCh)
 }
 
 // produceKVs picks up ranges from rangeCh, generates KV lists and sends them to kvChan.
@@ -249,8 +254,7 @@ func (st *Stream) produceKVs(ctx context.Context, threadId int) error {
 				list, err = st.KeyToList(item.KeyCopy(nil), itr)
 			}
 			if err != nil {
-				st.db.opt.Warningf("While reading key: %x, got error: %v", item.Key(), err)
-				continue
+				return fmt.Errorf("stream key %x: %w", prevKey, err)
 			}
 			if list == nil || len(list.Kv) == 0 {
 				continue
@@ -413,8 +417,11 @@ outer:
 // are serial. In case any of these steps encounter an error, Orchestrate would stop execution and
 // return that error. Orchestrate can be called multiple times, but in serial order.
 func (st *Stream) Orchestrate(ctx context.Context) error {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	if st.NumGo <= 0 {
+		return fmt.Errorf("stream requires at least one producer")
+	}
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 	st.rangeCh = make(chan keyRange, 3) // Contains keys for posting lists.
 
 	// kvChan should only have a small capacity to ensure that we don't buffer up too much data if
@@ -426,54 +433,37 @@ func (st *Stream) Orchestrate(ctx context.Context) error {
 		st.KeyToList = st.ToList
 	}
 
-	// Picks up ranges from Badger, and sends them to rangeCh.
-	go st.produceRanges(ctx)
-
-	errCh := make(chan error, st.NumGo) // Stores error by consumeKeys.
-	var wg sync.WaitGroup
-	for i := 0; i < st.NumGo; i++ {
-		wg.Add(1)
-
-		go func(threadId int) {
-			defer wg.Done()
-			// Picks up ranges from rangeCh, generates KV lists, and sends them to kvChan.
-			if err := st.produceKVs(ctx, threadId); err != nil {
-				select {
-				case errCh <- err:
-				default:
-				}
-			}
-		}(i)
-	}
-
-	// Pick up key-values from kvChan and send to stream.
-	kvErr := make(chan error, 1)
+	var producers sync.WaitGroup
+	producers.Add(1)
 	go func() {
-		// Picks up KV lists from kvChan, and sends them to Output.
-		err := st.streamKVs(ctx)
-		if err != nil {
-			cancel() // Stop all the go routines.
-		}
-		kvErr <- err
+		defer producers.Done()
+		st.produceRanges(ctx)
 	}()
-	wg.Wait()        // Wait for produceKVs to be over.
-	close(st.kvChan) // Now we can close kvChan.
-	defer func() {
-		// If due to some error, we have buffers left in kvChan, we should release them.
-		for buf := range st.kvChan {
-			_ = buf.Release()
-		}
-	}()
-
-	select {
-	case err := <-errCh: // Check error from produceKVs.
-		return err
-	default:
+	for i := 0; i < st.NumGo; i++ {
+		producers.Add(1)
+		go func() {
+			defer producers.Done()
+			if err := st.produceKVs(ctx, i); err != nil {
+				cancel(err)
+			}
+		}()
 	}
 
-	// Wait for key streaming to be over.
-	err := <-kvErr
-	return err
+	sent := make(chan struct{})
+	go func() {
+		defer close(sent)
+		if err := st.streamKVs(ctx); err != nil {
+			cancel(err)
+		}
+	}()
+	producers.Wait()
+	close(st.kvChan)
+	<-sent
+	// Release batches left in the queue if the sender stopped early.
+	for buf := range st.kvChan {
+		_ = buf.Release()
+	}
+	return context.Cause(ctx)
 }
 
 func (db *DB) newStream() *Stream {

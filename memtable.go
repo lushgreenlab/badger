@@ -343,25 +343,35 @@ func (lf *logFile) writeEntry(buf *bytes.Buffer, e *Entry, opt Options) error {
 
 func (lf *logFile) decodeEntry(buf []byte, offset uint32) (*Entry, error) {
 	var h header
-	hlen := h.Decode(buf)
-	kv := buf[hlen:]
+	kv, err := lf.decodeKV(buf, offset, &h, lf.opt.VerifyValueChecksum)
+	if err != nil {
+		return nil, err
+	}
+	return &Entry{
+		meta: h.meta, UserMeta: h.userMeta, ExpiresAt: h.expiresAt,
+		offset: offset, Key: kv[:h.klen:h.klen], Value: kv[h.klen:],
+	}, nil
+}
+
+// buf contains exactly one encoded entry, including its trailing checksum.
+func (lf *logFile) decodeKV(buf []byte, offset uint32, h *header, verifyChecksum bool) ([]byte, error) {
+	payloadEnd := len(buf) - crc32.Size
+	if payloadEnd < 0 {
+		return nil, io.ErrUnexpectedEOF
+	}
+	payload := buf[:payloadEnd:payloadEnd]
+	if verifyChecksum && crc32.Checksum(payload, y.CastagnoliCrcTable) != y.BytesToU32(buf[payloadEnd:]) {
+		return nil, fmt.Errorf("value log offset %d: %w", offset, y.ErrChecksumMismatch)
+	}
+	hlen := h.Decode(payload)
+	if hlen == 0 || uint64(h.klen)+uint64(h.vlen) != uint64(len(payload)-hlen) {
+		return nil, fmt.Errorf("invalid value log entry at offset %d", offset)
+	}
+	kv := payload[hlen:]
 	if lf.encryptionEnabled() {
-		var err error
-		// No need to worry about mmap. because, XORBlock allocates a byte array to do the
-		// xor. So, the given slice is not being mutated.
-		if kv, err = lf.decryptKV(kv, offset); err != nil {
-			return nil, err
-		}
+		return lf.decryptKV(kv, offset)
 	}
-	e := &Entry{
-		meta:      h.meta,
-		UserMeta:  h.userMeta,
-		ExpiresAt: h.expiresAt,
-		offset:    offset,
-		Key:       kv[:h.klen],
-		Value:     kv[h.klen : h.klen+h.vlen],
-	}
-	return e, nil
+	return kv, nil
 }
 
 func (lf *logFile) decryptKV(buf []byte, offset uint32) ([]byte, error) {
@@ -388,16 +398,16 @@ func (lf *logFile) read(p valuePointer) (buf []byte, err error) {
 	// 4GB, which overflows the uint32 during conversion to make the size 0,
 	// causing the read to fail with ErrEOF. See issue #585.
 	size := int64(len(lf.Data))
-	valsz := p.Len
+	end := int64(offset) + int64(p.Len)
 	lfsz := lf.size.Load()
-	if int64(offset) >= size || int64(offset+valsz) > size ||
+	if int64(offset) >= size || end > size ||
 		// Ensure that the read is within the file's actual size. It might be possible that
 		// the offset+valsz length is beyond the file's actual size. This could happen when
 		// dropAll and iterations are running simultaneously.
-		int64(offset+valsz) > int64(lfsz) {
+		end > int64(lfsz) {
 		err = y.ErrEOF
 	} else {
-		buf = lf.Data[offset : offset+valsz]
+		buf = lf.Data[offset:end:end]
 	}
 	return buf, err
 }

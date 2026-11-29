@@ -9,14 +9,13 @@ import (
 	"bytes"
 	"fmt"
 	"hash/crc32"
-	"math"
 	"sort"
 	"sync"
 	"time"
 
+	"github.com/dgraph-io/ristretto/v2/z"
 	"github.com/lushgreenlab/badger/v4/table"
 	"github.com/lushgreenlab/badger/v4/y"
-	"github.com/dgraph-io/ristretto/v2/z"
 )
 
 type prefetchStatus uint8
@@ -110,11 +109,17 @@ func (item *Item) Value(fn func(val []byte) error) error {
 func (item *Item) ValueCopy(dst []byte) ([]byte, error) {
 	item.wg.Wait()
 	if item.status == prefetched {
-		return y.SafeCopy(dst, item.val), item.err
+		if item.err != nil {
+			return nil, item.err
+		}
+		return y.SafeCopy(dst, item.val), nil
 	}
 	buf, cb, err := item.yieldItemValue()
 	defer runCallback(cb)
-	return y.SafeCopy(dst, buf), err
+	if err != nil {
+		return nil, err
+	}
+	return y.SafeCopy(dst, buf), nil
 }
 
 func (item *Item) hasValue() bool {
@@ -137,7 +142,6 @@ func (item *Item) DiscardEarlierVersions() bool {
 }
 
 func (item *Item) yieldItemValue() ([]byte, func(), error) {
-	key := item.Key() // No need to copy.
 	if !item.hasValue() {
 		return nil, nil, nil
 	}
@@ -152,40 +156,16 @@ func (item *Item) yieldItemValue() ([]byte, func(), error) {
 		return val, nil, nil
 	}
 
+	if uintptr(len(item.vptr)) != vptrSize {
+		return nil, nil, fmt.Errorf("invalid value pointer length %d for key %x", len(item.vptr), item.Key())
+	}
 	var vp valuePointer
 	vp.Decode(item.vptr)
-	db := item.txn.db
-	result, cb, err := db.vlog.Read(vp, item.slice)
+	value, release, err := item.txn.db.vlog.Read(vp, item.slice)
 	if err != nil {
-		db.opt.Errorf("Unable to read: Key: %v, Version : %v, meta: %v, userMeta: %v"+
-			" Error: %v", key, item.version, item.meta, item.userMeta, err)
-		var txn *Txn
-		if db.opt.managedTxns {
-			txn = db.NewTransactionAt(math.MaxUint64, false)
-		} else {
-			txn = db.NewTransaction(false)
-		}
-		defer txn.Discard()
-
-		iopt := DefaultIteratorOptions
-		iopt.AllVersions = true
-		iopt.InternalAccess = true
-		iopt.PrefetchValues = false
-
-		it := txn.NewKeyIterator(item.Key(), iopt)
-		defer it.Close()
-		for it.Rewind(); it.Valid(); it.Next() {
-			item := it.Item()
-			var vp valuePointer
-			if item.meta&bitValuePointer > 0 {
-				vp.Decode(item.vptr)
-			}
-			db.opt.Errorf("Key: %v, Version : %v, meta: %v, userMeta: %v valuePointer: %+v",
-				item.Key(), item.version, item.meta, item.userMeta, vp)
-		}
+		return nil, nil, fmt.Errorf("read value for key %x at version %d: %w", item.Key(), item.version, err)
 	}
-	// Don't return error if we cannot read the value. Just log the error.
-	return result, cb, nil
+	return value, release, nil
 }
 
 func runCallback(cb func()) {
@@ -707,7 +687,6 @@ func (it *Iterator) fill(item *Item) {
 	if it.opt.PrefetchValues {
 		item.wg.Add(1)
 		go func() {
-			// FIXME we are not handling errors here.
 			item.prefetchValue()
 			item.wg.Done()
 		}()

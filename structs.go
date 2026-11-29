@@ -8,6 +8,7 @@ package badger
 import (
 	"encoding/binary"
 	"fmt"
+	"math"
 	"time"
 	"unsafe"
 )
@@ -81,17 +82,29 @@ func (h header) Encode(out []byte) int {
 }
 
 // Decode decodes the given header from the provided byte slice.
-// Returns the number of bytes read.
+// Returns the number of bytes read, or zero for an invalid header.
 func (h *header) Decode(buf []byte) int {
+	if len(buf) < 2 {
+		return 0
+	}
 	h.meta, h.userMeta = buf[0], buf[1]
 	index := 2
 	klen, count := binary.Uvarint(buf[index:])
+	if count <= 0 || klen > math.MaxUint32 {
+		return 0
+	}
 	h.klen = uint32(klen)
 	index += count
 	vlen, count := binary.Uvarint(buf[index:])
+	if count <= 0 || vlen > math.MaxUint32 {
+		return 0
+	}
 	h.vlen = uint32(vlen)
 	index += count
 	h.expiresAt, count = binary.Uvarint(buf[index:])
+	if count <= 0 {
+		return 0
+	}
 	return index + count
 }
 
